@@ -1,0 +1,14 @@
+"feature","group","present"
+"age_years","Baseline",TRUE
+"sex","Baseline",TRUE
+"malignancy_group","Baseline",TRUE
+"canonical_name","Baseline",TRUE
+"occr_country","Baseline",TRUE
+"event_year","Baseline",TRUE
+"reaction_count","Additional",TRUE
+"indication_count","Additional",TRUE
+"weight_kg","Additional",TRUE
+"route","Additional",TRUE
+"dose_form_group","Additional",TRUE
+"dose_freq","Additional",TRUE
+"days_from_start_to_event","Additional",TRUE
