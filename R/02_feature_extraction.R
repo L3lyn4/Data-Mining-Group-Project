@@ -236,11 +236,24 @@ demo_features <- demo_oncology[
     sex,
     weight_kg,
     occr_country,
+    fda_dt,
     event_dt,
     event_dt_precision,
     event_year
   )
 ]
+
+# FDA receipt date QC
+sum(is.na(demo_features$fda_dt))
+
+table(date_precision(demo_features$fda_dt))
+
+summary(
+  as.IDate(
+    as.character(demo_features$fda_dt),
+    format = "%Y%m%d"
+  )
+)
 
 # QC
 nrow(demo_features)
@@ -808,5 +821,15 @@ saveRDS(
     analysis_dir,
     "analysis_data_raw.rds"
   )
+)
+
+# Save unique drug records for feature engineering
+drug_report_rows <- unique(
+  drug_oncology[, .(primaryid, caseid, drug_seq)]
+)
+
+saveRDS(
+  drug_report_rows,
+  file.path(analysis_dir, "drug_report_rows.rds")
 )
 

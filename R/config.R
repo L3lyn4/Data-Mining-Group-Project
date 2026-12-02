@@ -97,3 +97,14 @@ ther_cols <- c(
   "dur_cod"
 )
 
+demo_feature_cols <- c(
+  "primaryid",
+  "fda_dt",
+  "event_dt",
+  "age",
+  "age_cod",
+  "sex",
+  "wt",
+  "wt_cod",
+  "occr_country"
+)
