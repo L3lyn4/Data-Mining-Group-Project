@@ -1,5 +1,18 @@
+# ============================================================
+# CLASSIFICATION: BASELINE VS ALL ENGINEERED FEATURES
+# ============================================================
+
+# Objective:
+# Evaluate whether the combined inclusion of externally engineered
+# pharmacological and regulatory features improves classification
+# performance compared with the FAERS-derived baseline.
+
+# This script evaluates all engineered features simultaneously.
+# Individual engineered feature comparisons are not performed here.
+
 # Requires analysis_data/analysis_data_engineered.rds.
-# Edit base_requested and extra_requested in section 4 to revise the comparison
+# Edit base_requested and extra_requested in Section 4
+# to revise the feature sets.
 # install.packages(c("data.table", "bit64", "caret", "recipes", "glmnet",
 #                    "randomForest", "xgboost", "pROC", "ggplot2"))
 
@@ -23,7 +36,7 @@ if (!file.exists(input_file)) {
   stop("Cannot find ", input_file, " in working directory: ", getwd(),
        "\nUse setwd('path/to/your/project') or RStudio Project before running.")
 }
-out_dir <- "classification_results_updated"
+out_dir <- "classification_baseline_vs_all_EF"
 dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
 # ============================================================
@@ -57,16 +70,22 @@ if (anyNA(raw$serious) || !all(as.character(raw$serious) %in% c("0", "1"))) {
 # Input contains one row per FAERS report. The binary outcome indicates
 # whether seriousness was recorded; it does not independently establish clinical
 # severity or predict whether a future patient will experience an adverse event.
-# Standard report-level predictors vs additional report/drug descriptors.
+# FAERS-derived predictors vs externally engineered features.
 
 # ============================================================
 # 4. DEFINE BASELINE AND EXTENDED FEATURE SETS
 # ============================================================
 
-# Baseline: FAERS-derived report characteristics, including routine transformations.
-# Extended: baseline plus external pharmacological and regulatory information.
-# Report year is derived from FDA receipt date, not the event date.
+# Baseline: FAERS-derived report characteristics, including
+# routine transformations.
 
+# Extended: baseline plus all five externally engineered
+# pharmacological and regulatory features simultaneously.
+
+# The comparison assesses the collective predictive contribution
+# of the engineered features, rather than their individual effects.
+
+# Report year is derived from FDA receipt date, not the event date.
 if (!"report_date" %in% names(raw)) stop("Missing report_date")
 raw$report_year <- as.integer(format(as.Date(raw$report_date), "%Y"))
 
@@ -200,7 +219,7 @@ make_recipe <- function(dat) {
     )
 }
 
-# PR AUC computed for minority NonSerious class (scores = 1 - P(Serious)).
+# Average precision computed for the minority NonSerious class.
                                         
 # ============================================================
 # 8. CLASSIFICATION EVALUATION FUNCTIONS
@@ -219,7 +238,7 @@ average_precision <- function(truth_positive, scores) {
 }
 
 # ============================================================
-# 9. TO PREPARE MODEL-SPECIFIC DATA
+# 9. PREPARE MODEL-SPECIFIC DATA
 # ============================================================
 
 make_data <- function(data, features) {
@@ -333,6 +352,13 @@ fit_native_xgb <- function(tr, te, fold_indices, label) {
 # 11. TRAIN AND EVALUATE SIX MODEL CONFIGURATIONS
 # ============================================================
 
+# Train three algorithms for each of the two feature sets:
+# 1. Baseline: FAERS-derived predictors only.
+# 2. Extended: baseline + all engineered features.
+#
+# Identical training, validation and evaluation procedures
+# are used for both feature sets.
+                                        
 models <- list(); scores <- list(); preds <- list(); importance <- list()
 # The same modeling procedure for both predictor sets.
 for (set_name in names(feature_sets)) {
@@ -402,7 +428,8 @@ for (set_name in names(feature_sets)) {
     # sensitivity_serious: proportion of serious reports correctly flagged;
     # specificity_nonserious: proportion of non-serious reports correctly flagged;
     # TP/FN/TN/FP: counts underlying these threshold-dependent metrics.
-    # Not causation.
+    # F1_nonserious: harmonic mean of precision and recall
+    # for the minority NonSerious class.
     
     scores[[key]] <- data.frame(
       feature_set = set_name, algorithm = algorithm,
