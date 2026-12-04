@@ -813,7 +813,8 @@ ablation_control <- caret::trainControl(
   repeats = 2,
   index = fold_indices,
   classProbs = TRUE,
-  summaryFunction = caret::twoClassSummary
+  summaryFunction = caret::twoClassSummary,
+  savePredictions = "final"
 )
 
 ridge_grid <- expand.grid(
@@ -933,12 +934,12 @@ candidate_missingness <- setNames(
   feature_overview$feature
 )[candidate_features]
 
-ablation_ranked_features <- ablation_results$removed_feature[
-  order(ablation_results$delta_AUC)
-]
+ablation_ranked_features <-
+  ablation_results$removed_feature[
+    order(ablation_results$delta_AUC)
+  ]
 
-# RF ranking accounts for both original predictors
-# and their numerical missingness indicators.
+# RF importance includes the corresponding missingness indicator.
 
 rf_feature_ranking <- do.call(
   rbind,
@@ -962,10 +963,22 @@ rf_feature_ranking <- rf_feature_ranking[
 
 rf_ranked_features <- rf_feature_ranking$feature
 
-print(rf_feature_ranking, row.names = FALSE)
+domain_informed_features <- c(
+  "age_years",
+  "sex",
+  "malignancy_group",
+  "canonical_name",
+  "route",
+  "dose_form_group",
+  "dose_freq",
+  "days_from_start_to_event",
+  "reaction_count",
+  "occr_country",
+  "report_year"
+)
 
-# Candidate sets reflect data quality, predictor redundancy,
-# LASSO selection, ablation and RF permutation importance.
+# Candidate sets reflect data quality, redundancy,
+# statistical selection and domain relevance.
 
 comparison_sets <- list(
   
@@ -1002,7 +1015,9 @@ comparison_sets <- list(
   
   RF_top_10 = head(rf_ranked_features, 10),
   
-  RF_top_7 = head(rf_ranked_features, 7)
+  RF_top_7 = head(rf_ranked_features, 7),
+  
+  Domain_informed = domain_informed_features
 )
 
 # Identical feature sets are evaluated only once.
@@ -1015,24 +1030,46 @@ set_keys <- vapply(
 
 comparison_sets <- comparison_sets[!duplicated(set_keys)]
 
-print(comparison_sets)
+stopifnot(
+  all(unlist(comparison_sets) %in% candidate_features)
+)
+
+feature_membership <- data.frame(
+  feature = candidate_features
+)
+
+for (nm in names(comparison_sets)) {
+  
+  feature_membership[[nm]] <-
+    candidate_features %in% comparison_sets[[nm]]
+}
+
+print(feature_membership, row.names = FALSE)
 print(lengths(comparison_sets))
 
+# 14.2. Cross-validation and preprocessing
 
-# 14.2. Random Forest modeling function
+# All feature sets use identical repeated CV partitions.
+# Preprocessing is estimated within each training fold.
 
-# RF preprocessing is estimated separately within each CV fold.
+comparison_control <- ablation_control
+comparison_control$savePredictions <- "final"
 
-fit_rf_model <- function(features) {
+make_comparison_recipe <- function(model_data, model_name) {
   
-  model_data <- train_raw[, c("serious", features)]
-  
-  model_recipe <- recipes::recipe(
+  rec <- recipes::recipe(
     serious ~ ., data = model_data
-  ) |>
-    recipes::step_string2factor(
-      recipes::all_nominal_predictors()
-    ) |>
+  )
+  
+  if (model_name == "Random_Forest") {
+    
+    rec <- rec |>
+      recipes::step_string2factor(
+        recipes::all_nominal_predictors()
+      )
+  }
+  
+  rec <- rec |>
     recipes::step_indicate_na(
       recipes::all_numeric_predictors()
     ) |>
@@ -1050,248 +1087,76 @@ fit_rf_model <- function(features) {
       recipes::all_nominal_predictors(),
       threshold = 0.01,
       other = "Other"
-    ) |>
+    )
+  
+  if (model_name != "Random_Forest") {
+    
+    rec <- rec |>
+      recipes::step_dummy(
+        recipes::all_nominal_predictors(),
+        one_hot = TRUE
+      )
+  }
+  
+  rec |>
     recipes::step_zv(
       recipes::all_predictors()
     )
+}
+
+# 14.3. Ridge and Random Forest modeling
+
+# Hyperparameters are selected by mean CV ROC-AUC.
+
+fit_comparison_model <- function(features, model_name) {
   
-  rf_grid <- expand.grid(
-    mtry = seq_len(length(features))
+  model_data <- train_raw[, c("serious", features)]
+  
+  model_recipe <- make_comparison_recipe(
+    model_data,
+    model_name
   )
   
   set.seed(2026)
   
-  caret::train(
-    model_recipe,
-    data = model_data,
-    method = "rf",
-    metric = "ROC",
-    trControl = ablation_control,
-    tuneGrid = rf_grid,
-    ntree = 500,
-    importance = FALSE
-  )
-}
-
-
-# 14.3. Cross-validated model comparison
-
-# Ridge and Random Forest use identical training partitions
-# and repeated CV folds across all candidate feature sets.
-
-comparison_models <- list(
-  Ridge = list(Full = full_ridge),
-  Random_Forest = list()
-)
-
-for (nm in names(comparison_sets)) {
-  
-  if (nm != "Full") {
+  if (model_name == "Ridge") {
     
-    cat("Fitting Ridge:", nm, "\n")
+    fit <- caret::train(
+      model_recipe,
+      data = model_data,
+      method = "glmnet",
+      metric = "ROC",
+      trControl = comparison_control,
+      tuneGrid = ridge_grid,
+      standardize = TRUE
+    )
     
-    comparison_models$Ridge[[nm]] <-
-      fit_ablation_model(comparison_sets[[nm]])
+  } else {
+    
+    rf_grid <- expand.grid(
+      mtry = seq_len(length(features))
+    )
+    
+    fit <- caret::train(
+      model_recipe,
+      data = model_data,
+      method = "rf",
+      metric = "ROC",
+      trControl = comparison_control,
+      tuneGrid = rf_grid,
+      ntree = 500,
+      importance = FALSE
+    )
   }
   
-  cat("Fitting Random Forest:", nm, "\n")
-  
-  comparison_models$Random_Forest[[nm]] <-
-    fit_rf_model(comparison_sets[[nm]])
-}
-
-
-# 14.4. Performance comparison
-
-feature_set_results <- do.call(
-  rbind,
-  lapply(names(comparison_models), function(model_name) {
-    
-    do.call(
-      rbind,
-      lapply(names(comparison_models[[model_name]]), function(nm) {
-        
-        fit <- comparison_models[[model_name]][[nm]]
-        
-        data.frame(
-          model = model_name,
-          feature_set = nm,
-          n_features = length(comparison_sets[[nm]]),
-          ROC_AUC = mean(fit$resample$ROC),
-          ROC_SD = sd(fit$resample$ROC),
-          Sensitivity = mean(fit$resample$Sens),
-          Specificity = mean(fit$resample$Spec)
-        )
-      })
-    )
-  })
-)
-
-feature_set_results$Balanced_Accuracy <- (
-  feature_set_results$Sensitivity +
-    feature_set_results$Specificity
-) / 2
-
-feature_set_results$delta_vs_full <- NA_real_
-feature_set_results$delta_vs_best <- NA_real_
-
-# Performance differences are calculated within each algorithm.
-
-for (model_name in unique(feature_set_results$model)) {
-  
-  idx <- feature_set_results$model == model_name
-  
-  model_full_auc <- feature_set_results$ROC_AUC[
-    idx & feature_set_results$feature_set == "Full"
-  ]
-  
-  model_best_auc <- max(
-    feature_set_results$ROC_AUC[idx]
-  )
-  
-  feature_set_results$delta_vs_full[idx] <-
-    feature_set_results$ROC_AUC[idx] - model_full_auc
-  
-  feature_set_results$delta_vs_best[idx] <-
-    feature_set_results$ROC_AUC[idx] - model_best_auc
-}
-
-feature_set_results <- feature_set_results[
-  order(
-    feature_set_results$model,
-    -feature_set_results$ROC_AUC
-  ),
-]
-
-rownames(feature_set_results) <- NULL
-
-print(feature_set_results, row.names = FALSE)
-
-
-# 14.5. Combined feature set comparison
-
-ridge_results <- subset(
-  feature_set_results,
-  model == "Ridge",
-  select = c(
-    feature_set, n_features, ROC_AUC,
-    Balanced_Accuracy, Specificity
-  )
-)
-
-rf_results <- subset(
-  feature_set_results,
-  model == "Random_Forest",
-  select = c(
-    feature_set, n_features, ROC_AUC,
-    Balanced_Accuracy, Specificity
-  )
-)
-
-combined_results <- merge(
-  ridge_results,
-  rf_results,
-  by = c("feature_set", "n_features"),
-  suffixes = c("_Ridge", "_RF")
-)
-
-combined_results$Mean_ROC_AUC <- (
-  combined_results$ROC_AUC_Ridge +
-    combined_results$ROC_AUC_RF
-) / 2
-
-combined_results$Mean_Balanced_Accuracy <- (
-  combined_results$Balanced_Accuracy_Ridge +
-    combined_results$Balanced_Accuracy_RF
-) / 2
-
-combined_results <- combined_results[
-  order(-combined_results$Mean_ROC_AUC),
-]
-
-print(combined_results, row.names = FALSE)
-
-
-# 14.6. Performance visualization
-
-plot_results <- combined_results[
-  order(combined_results$Mean_ROC_AUC),
-]
-
-par(mar = c(5, 12, 4, 2))
-
-barplot(
-  t(as.matrix(
-    plot_results[, c("ROC_AUC_Ridge", "ROC_AUC_RF")]
-  )),
-  beside = TRUE,
-  horiz = TRUE,
-  names.arg = plot_results$feature_set,
-  las = 1,
-  col = c("steelblue", "darkseagreen"),
-  xlim = c(0, 1),
-  xlab = "Mean CV ROC-AUC",
-  main = "Feature Set Performance by Model",
-  legend.text = c("Ridge", "Random Forest"),
-  args.legend = list(
-    x = "bottomright",
-    bty = "n"
-  )
-)
-
-par(mar = c(5.1, 4.1, 4.1, 2.1))
-
-
-# 14.7. Predictive performance and model complexity
-
-plot(
-  combined_results$n_features,
-  combined_results$Mean_ROC_AUC,
-  pch = 19,
-  xlab = "Number of predictors",
-  ylab = "Mean ROC-AUC across models",
-  main = "Feature Set Performance and Complexity",
-  ylim = extendrange(
-    combined_results$Mean_ROC_AUC,
-    f = 0.15
-  )
-)
-
-text(
-  combined_results$n_features,
-  combined_results$Mean_ROC_AUC,
-  labels = combined_results$feature_set,
-  pos = 3,
-  cex = 0.7
-)
-
-abline(
-  h = combined_results$Mean_ROC_AUC[
-    combined_results$feature_set == "Full"
-  ],
-  lty = 2,
-  col = "grey50"
-)
-
-
-# 14.8. Save intermediate modeling results
-
-saveRDS(
   list(
-    comparison_sets = comparison_sets,
-    comparison_models = comparison_models,
-    feature_set_results = feature_set_results,
-    combined_results = combined_results,
-    fold_indices = fold_indices,
-    train_ids = train_raw$primaryid
-  ),
-  file.path(
-    "analysis_data",
-    "baseline_comparison_intermediate.rds"
+    bestTune = fit$bestTune,
+    pred = fit$pred,
+    tuning_results = fit$results
   )
-)
+}
 
-# 14.9. XGBoost modeling
+# 14.4. Native XGBoost modeling
 
 xgb_grid <- expand.grid(
   nrounds = c(100, 200, 300),
@@ -1302,70 +1167,64 @@ fit_xgb_model <- function(features) {
   
   model_data <- train_raw[, c("serious", features)]
   
-  model_recipe <- recipes::recipe(
-    serious ~ ., data = model_data
-  ) |>
-    recipes::step_indicate_na(
-      recipes::all_numeric_predictors()
-    ) |>
-    recipes::step_impute_median(
-      recipes::all_numeric_predictors()
-    ) |>
-    recipes::step_novel(
-      recipes::all_nominal_predictors()
-    ) |>
-    recipes::step_unknown(
-      recipes::all_nominal_predictors(),
-      new_level = "Missing"
-    ) |>
-    recipes::step_other(
-      recipes::all_nominal_predictors(),
-      threshold = 0.01,
-      other = "Other"
-    ) |>
-    recipes::step_dummy(
-      recipes::all_nominal_predictors(),
-      one_hot = TRUE
-    ) |>
-    recipes::step_zv(
-      recipes::all_predictors()
-    )
+  predictions <- vector(
+    "list",
+    length(fold_indices) * nrow(xgb_grid)
+  )
   
-  cv_predictions <- list()
+  cv_scores <- matrix(
+    NA_real_,
+    nrow = length(fold_indices),
+    ncol = nrow(xgb_grid)
+  )
   
-  # Preprocessing and model fitting are performed
-  # separately within each CV fold.
+  counter <- 0L
   
   for (j in seq_along(fold_indices)) {
     
     in_idx <- fold_indices[[j]]
-    out_idx <- setdiff(seq_len(nrow(model_data)), in_idx)
+    
+    out_idx <- setdiff(
+      seq_len(nrow(model_data)),
+      in_idx
+    )
     
     fold_train <- model_data[in_idx, , drop = FALSE]
     fold_valid <- model_data[out_idx, , drop = FALSE]
     
-    rec_fold <- recipes::prep(
-      model_recipe,
-      training = fold_train
+    rec <- recipes::prep(
+      make_comparison_recipe(fold_train, "XGBoost"),
+      training = fold_train,
+      retain = TRUE
+    )
+    
+    baked_train <- recipes::bake(
+      rec, new_data = fold_train
+    )
+    
+    baked_valid <- recipes::bake(
+      rec, new_data = fold_valid
     )
     
     x_train <- as.matrix(
-      recipes::bake(
-        rec_fold,
-        new_data = fold_train,
-        recipes::all_predictors()
-      )
+      baked_train[, names(baked_train) != "serious"]
     )
     
     x_valid <- as.matrix(
-      recipes::bake(
-        rec_fold,
-        new_data = fold_valid,
-        recipes::all_predictors()
-      )
+      baked_valid[, names(baked_valid) != "serious"]
     )
     
-    y_train <- as.integer(fold_train$serious == "Serious")
+    storage.mode(x_train) <- "double"
+    storage.mode(x_valid) <- "double"
+    
+    stopifnot(
+      all(is.finite(x_train)),
+      all(is.finite(x_valid))
+    )
+    
+    y_train <- as.integer(
+      fold_train$serious == "Serious"
+    )
     
     dtrain <- xgboost::xgb.DMatrix(
       x_train,
@@ -1399,245 +1258,73 @@ fit_xgb_model <- function(features) {
         predict(booster, dvalid)
       )
       
-      cv_predictions[[length(cv_predictions) + 1L]] <-
-        data.frame(
-          grid_id = g,
-          Resample = names(fold_indices)[j],
-          rowIndex = out_idx,
-          obs = fold_valid$serious,
-          Serious = prob,
-          NonSerious = 1 - prob,
-          pred = factor(
-            ifelse(
-              prob >= 0.5,
-              "Serious",
-              "NonSerious"
-            ),
-            levels = c("Serious", "NonSerious")
+      cv_scores[j, g] <- as.numeric(
+        pROC::auc(
+          pROC::roc(
+            fold_valid$serious,
+            prob,
+            levels = c("NonSerious", "Serious"),
+            direction = "<",
+            quiet = TRUE
           )
         )
+      )
+      
+      counter <- counter + 1L
+      
+      predictions[[counter]] <- data.frame(
+        grid_id = g,
+        Resample = names(fold_indices)[j],
+        rowIndex = out_idx,
+        obs = fold_valid$serious,
+        Serious = prob,
+        NonSerious = 1 - prob,
+        pred = factor(
+          ifelse(
+            prob >= 0.5,
+            "Serious",
+            "NonSerious"
+          ),
+          levels = c("Serious", "NonSerious")
+        )
+      )
     }
     
-    cat("  CV fold", j, "/", length(fold_indices), "\n")
+    cat(
+      "CV fold", j, "/", length(fold_indices), "\n"
+    )
   }
   
-  cv_predictions <- do.call(rbind, cv_predictions)
-  
-  cv_scores <- do.call(
-    rbind,
-    lapply(
-      split(
-        cv_predictions,
-        list(
-          cv_predictions$grid_id,
-          cv_predictions$Resample
-        ),
-        drop = TRUE
-      ),
-      function(d) {
-        
-        cm <- caret::confusionMatrix(
-          d$pred,
-          d$obs,
-          positive = "Serious"
-        )
-        
-        data.frame(
-          grid_id = d$grid_id[1],
-          Resample = d$Resample[1],
-          ROC = as.numeric(
-            pROC::auc(
-              pROC::roc(
-                d$obs,
-                d$Serious,
-                levels = c("NonSerious", "Serious"),
-                direction = "<",
-                quiet = TRUE
-              )
-            )
-          ),
-          Sens = unname(cm$byClass["Sensitivity"]),
-          Spec = unname(cm$byClass["Specificity"])
-        )
-      }
-    )
+  tuning_results <- cbind(
+    xgb_grid,
+    ROC = colMeans(cv_scores)
   )
   
-  tuning_results <- aggregate(
-    ROC ~ grid_id,
-    data = cv_scores,
-    FUN = mean
-  )
+  best <- which.max(tuning_results$ROC)
   
-  best_id <- tuning_results$grid_id[
-    which.max(tuning_results$ROC)
-  ]
+  all_predictions <- do.call(rbind, predictions)
   
   list(
-    bestTune = xgb_grid[best_id, , drop = FALSE],
-    resample = cv_scores[
-      cv_scores$grid_id == best_id,
+    bestTune = xgb_grid[best, , drop = FALSE],
+    pred = all_predictions[
+      all_predictions$grid_id == best,
+      ,
+      drop = FALSE
     ],
-    pred = cv_predictions[
-      cv_predictions$grid_id == best_id,
-    ],
-    tuning_results = merge(
-      data.frame(
-        grid_id = seq_len(nrow(xgb_grid)),
-        xgb_grid
-      ),
-      tuning_results,
-      by = "grid_id"
-    )
+    tuning_results = tuning_results
   )
 }
 
-comparison_models$XGBoost <- list()
+# 14.5. Cross-validated model fitting
 
-for (nm in names(comparison_sets)) {
-  
-  cat("Fitting XGBoost:", nm, "\n")
-  
-  comparison_models$XGBoost[[nm]] <-
-    fit_xgb_model(comparison_sets[[nm]])
-  
-  saveRDS(
-    comparison_models$XGBoost,
-    file.path(
-      "analysis_data",
-      "baseline_xgboost_models.rds"
-    )
-  )
-}
+# Predictions from the selected hyperparameters are retained
+# for all performance metrics.
 
-
-# 14.10. XGBoost performance
-
-xgb_results <- do.call(
-  rbind,
-  lapply(names(comparison_models$XGBoost), function(nm) {
-    
-    fit <- comparison_models$XGBoost[[nm]]
-    
-    data.frame(
-      model = "XGBoost",
-      feature_set = nm,
-      n_features = length(comparison_sets[[nm]]),
-      ROC_AUC = mean(fit$resample$ROC),
-      ROC_SD = sd(fit$resample$ROC),
-      Sensitivity = mean(fit$resample$Sens),
-      Specificity = mean(fit$resample$Spec)
-    )
-  })
+comparison_models <- list(
+  Ridge = list(),
+  Random_Forest = list(),
+  XGBoost = list()
 )
-
-xgb_results$Balanced_Accuracy <- (
-  xgb_results$Sensitivity +
-    xgb_results$Specificity
-) / 2
-
-xgb_results$delta_vs_full <-
-  xgb_results$ROC_AUC -
-  xgb_results$ROC_AUC[
-    xgb_results$feature_set == "Full"
-  ]
-
-xgb_results$delta_vs_best <-
-  xgb_results$ROC_AUC -
-  max(xgb_results$ROC_AUC)
-
-xgb_results <- xgb_results[
-  order(-xgb_results$ROC_AUC),
-]
-
-print(xgb_results, row.names = FALSE)
-
-# 14.11. Cross-validated predictions
-
-prediction_control <- ablation_control
-prediction_control$savePredictions <- "final"
-
-fit_cv_predictions <- function(features, model_name, best_tune) {
-  
-  model_data <- train_raw[, c("serious", features)]
-  
-  model_recipe <- recipes::recipe(
-    serious ~ ., data = model_data
-  )
-  
-  if (model_name == "Random_Forest") {
-    model_recipe <- model_recipe |>
-      recipes::step_string2factor(
-        recipes::all_nominal_predictors()
-      )
-  }
-  
-  model_recipe <- model_recipe |>
-    recipes::step_indicate_na(
-      recipes::all_numeric_predictors()
-    ) |>
-    recipes::step_impute_median(
-      recipes::all_numeric_predictors()
-    ) |>
-    recipes::step_novel(
-      recipes::all_nominal_predictors()
-    ) |>
-    recipes::step_unknown(
-      recipes::all_nominal_predictors(),
-      new_level = "Missing"
-    ) |>
-    recipes::step_other(
-      recipes::all_nominal_predictors(),
-      threshold = 0.01,
-      other = "Other"
-    )
-  
-  if (model_name == "Ridge") {
-    model_recipe <- model_recipe |>
-      recipes::step_dummy(
-        recipes::all_nominal_predictors(),
-        one_hot = TRUE
-      )
-  }
-  
-  model_recipe <- model_recipe |>
-    recipes::step_zv(
-      recipes::all_predictors()
-    )
-  
-  set.seed(2026)
-  
-  if (model_name == "Ridge") {
-    
-    fit <- caret::train(
-      model_recipe,
-      data = model_data,
-      method = "glmnet",
-      metric = "ROC",
-      trControl = prediction_control,
-      tuneGrid = best_tune,
-      standardize = TRUE
-    )
-    
-  } else {
-    
-    fit <- caret::train(
-      model_recipe,
-      data = model_data,
-      method = "rf",
-      metric = "ROC",
-      trControl = prediction_control,
-      tuneGrid = best_tune,
-      ntree = 500,
-      importance = FALSE
-    )
-  }
-  
-  fit$pred
-}
-
-# Previously selected hyperparameters are fixed.
-# The original repeated CV partitions are retained.
 
 cv_predictions_all <- list(
   Ridge = list(),
@@ -1645,38 +1332,49 @@ cv_predictions_all <- list(
   XGBoost = list()
 )
 
-for (model_name in names(cv_predictions_all)) {
+for (nm in names(comparison_sets)) {
   
-  for (nm in names(comparison_sets)) {
+  features <- comparison_sets[[nm]]
+  
+  for (model_name in names(comparison_models)) {
     
-    fit <- comparison_models[[model_name]][[nm]]
+    cat("Fitting:", model_name, nm, "\n")
     
-    if (!is.null(fit$pred) && nrow(fit$pred) > 0) {
+    if (model_name == "Ridge" &&
+        nm == "Full" &&
+        !is.null(full_ridge$pred) &&
+        nrow(full_ridge$pred) > 0) {
       
-      cat("Using saved predictions:", model_name, nm, "\n")
+      fit <- list(
+        bestTune = full_ridge$bestTune,
+        pred = full_ridge$pred,
+        tuning_results = full_ridge$results
+      )
       
-      cv_predictions_all[[model_name]][[nm]] <- fit$pred
+    } else if (model_name == "XGBoost") {
+      
+      fit <- fit_xgb_model(features)
       
     } else {
       
-      cat("Refitting:", model_name, nm, "\n")
-      
-      cv_predictions_all[[model_name]][[nm]] <-
-        fit_cv_predictions(
-          features = comparison_sets[[nm]],
-          model_name = model_name,
-          best_tune = fit$bestTune
-        )
+      fit <- fit_comparison_model(
+        features,
+        model_name
+      )
     }
     
-    saveRDS(
-      cv_predictions_all,
-      file.path(
-        "analysis_data",
-        "baseline_cv_predictions.rds"
-      )
-    )
+    comparison_models[[model_name]][[nm]] <- fit
+    
+    cv_predictions_all[[model_name]][[nm]] <- fit$pred
   }
+  
+  saveRDS(
+    cv_predictions_all,
+    file.path(
+      "analysis_data",
+      "baseline_cv_predictions.rds"
+    )
+  )
 }
 
 prediction_counts <- sapply(
@@ -1686,7 +1384,48 @@ prediction_counts <- sapply(
 
 print(prediction_counts)
 
-# 14.12. Comprehensive model evaluation
+# Each training observation has one validation prediction
+# per CV repeat.
+
+stopifnot(
+  all(prediction_counts == 2 * nrow(train_raw))
+)
+
+for (models in cv_predictions_all) {
+  
+  for (predictions in models) {
+    
+    stopifnot(
+      setequal(
+        predictions$Resample,
+        names(fold_indices)
+      )
+    )
+    
+    for (fold_name in names(fold_indices)) {
+      
+      expected <- setdiff(
+        seq_len(nrow(train_raw)),
+        fold_indices[[fold_name]]
+      )
+      
+      observed <- predictions$rowIndex[
+        predictions$Resample == fold_name
+      ]
+      
+      stopifnot(
+        identical(
+          sort(as.integer(observed)),
+          sort(as.integer(expected))
+        )
+      )
+    }
+  }
+}
+
+# 14.6. Performance metrics
+
+# Average precision accounts for tied predicted probabilities.
 
 average_precision <- function(obs, prob) {
   
@@ -1697,7 +1436,9 @@ average_precision <- function(obs, prob) {
   positive <- positive[ord]
   prob <- prob[ord]
   
-  endpoints <- which(!duplicated(prob, fromLast = TRUE))
+  endpoints <- which(
+    !duplicated(prob, fromLast = TRUE)
+  )
   
   tp <- cumsum(positive)[endpoints]
   
@@ -1709,11 +1450,15 @@ average_precision <- function(obs, prob) {
 
 calculate_metrics <- function(d) {
   
-  # A common classification threshold of 0.5 is retained.
-  # Minority-class metrics refer to NonSerious reports.
+  # Serious is the positive class for sensitivity and ROC-AUC.
+  # Precision, F1 and AP refer to the NonSerious class.
   
   pred <- factor(
-    ifelse(d$Serious >= 0.5, "Serious", "NonSerious"),
+    ifelse(
+      d$Serious >= 0.5,
+      "Serious",
+      "NonSerious"
+    ),
     levels = c("Serious", "NonSerious")
   )
   
@@ -1737,6 +1482,7 @@ calculate_metrics <- function(d) {
   }
   
   data.frame(
+    
     ROC_AUC = as.numeric(
       pROC::auc(
         pROC::roc(
@@ -1748,15 +1494,40 @@ calculate_metrics <- function(d) {
         )
       )
     ),
+    
     Accuracy = (tp + tn) / length(obs),
+    
     Sensitivity = sensitivity,
+    
     Specificity = specificity,
+    
     Balanced_Accuracy = (sensitivity + specificity) / 2,
+    
     Precision_NonSerious = precision,
+    
     F1_NonSerious = 2 * tp / (2 * tp + fp + fn),
-    AP_NonSerious = average_precision(obs, d$NonSerious)
+    
+    AP_NonSerious = average_precision(
+      obs, d$NonSerious
+    )
   )
 }
+
+metric_names <- c(
+  "ROC_AUC",
+  "Accuracy",
+  "Sensitivity",
+  "Specificity",
+  "Balanced_Accuracy",
+  "Precision_NonSerious",
+  "F1_NonSerious",
+  "AP_NonSerious"
+)
+
+# 14.7. Model and feature set comparison
+
+# Metrics are calculated separately for each validation fold
+# and averaged across the repeated CV folds.
 
 fold_metrics <- do.call(
   rbind,
@@ -1789,17 +1560,6 @@ fold_metrics <- do.call(
   })
 )
 
-metric_names <- c(
-  "ROC_AUC",
-  "Accuracy",
-  "Sensitivity",
-  "Specificity",
-  "Balanced_Accuracy",
-  "Precision_NonSerious",
-  "F1_NonSerious",
-  "AP_NonSerious"
-)
-
 final_comparison <- aggregate(
   fold_metrics[, metric_names],
   by = fold_metrics[, c(
@@ -1854,24 +1614,8 @@ print(
   digits = 4
 )
 
-saveRDS(
-  final_comparison,
-  file.path(
-    "analysis_data",
-    "baseline_final_comparison.rds"
-  )
-)
-
-write.csv(
-  final_comparison,
-  file.path(
-    "analysis_data",
-    "baseline_final_comparison.csv"
-  ),
-  row.names = FALSE
-)
-
-# 14.13. Overall feature set comparison
+# Mean performance across algorithms provides a common
+# criterion for baseline feature set comparison.
 
 overall_comparison <- aggregate(
   final_comparison[, metric_names],
@@ -1892,237 +1636,101 @@ print(
   overall_comparison,
   row.names = FALSE,
   digits = 4
-)
-
-write.csv(
-  overall_comparison,
-  file.path(
-    "analysis_data",
-    "baseline_overall_comparison.csv"
-  ),
-  row.names = FALSE
 )
 
 # ROC-AUC differences among the leading feature sets
 # were small.
-# RF_top_10 achieved the highest mean balanced accuracy,
-# minority-class F1 and average precision.
+# Complete_features substantially reduced discrimination.
+# Domain_informed did not improve minority-class performance
+# compared with RF_top_10.
+# CV results are exploratory because feature selection and
+# model tuning use the same training data.
 
-# RF_top_10 achieved the highest mean accuracy,
-# specificity, balanced accuracy, minority-class
-# precision, F1 and average precision.
-# Its mean ROC-AUC was only 0.0016 below Ablation_top_10.
+# 14.8. Performance visualization
 
-# 14.14. Comparison of leading feature sets
-
-leading_sets <- c(
-  "Full",
-  "Ablation_top_10",
-  "RF_top_10",
-  "LASSO_selected"
+plot_metrics <- c(
+  "ROC_AUC",
+  "Balanced_Accuracy",
+  "F1_NonSerious",
+  "AP_NonSerious"
 )
 
-feature_membership <- data.frame(
-  feature = candidate_features
-)
-
-for (nm in leading_sets) {
-  feature_membership[[nm]] <-
-    candidate_features %in% comparison_sets[[nm]]
-}
-
-print(feature_membership, row.names = FALSE)
-
-print(comparison_sets$RF_top_10)
-
-print(comparison_sets$Ablation_top_10)
-
-print(setdiff(
-  comparison_sets$RF_top_10,
-  comparison_sets$Ablation_top_10
-))
-
-print(setdiff(
-  comparison_sets$Ablation_top_10,
-  comparison_sets$RF_top_10
-))
-
-# 14.15. Domain-informed feature set
-
-domain_informed_features <- c(
-  "age_years",
-  "sex",
-  "malignancy_group",
-  "canonical_name",
-  "route",
-  "dose_form_group",
-  "dose_freq",
-  "days_from_start_to_event",
-  "reaction_count",
-  "occr_country",
-  "report_year"
-)
-
-comparison_sets$Domain_informed <-
-  domain_informed_features
-
-# Predictive performance and domain relevance
-# are jointly considered in baseline feature selection.
-
-print(domain_informed_features)
-
-
-
-
-# 14.16. Domain-informed model evaluation
-
-comparison_models$Ridge$Domain_informed <-
-  fit_ablation_model(domain_informed_features)
-
-comparison_models$Random_Forest$Domain_informed <-
-  fit_rf_model(domain_informed_features)
-
-comparison_models$XGBoost$Domain_informed <-
-  fit_xgb_model(domain_informed_features)
-
-for (model_name in names(cv_predictions_all)) {
-  
-  fit <- comparison_models[[model_name]]$Domain_informed
-  
-  if (!is.null(fit$pred) && nrow(fit$pred) > 0) {
-    
-    cv_predictions_all[[model_name]]$Domain_informed <-
-      fit$pred
-    
-  } else {
-    
-    cv_predictions_all[[model_name]]$Domain_informed <-
-      fit_cv_predictions(
-        features = domain_informed_features,
-        model_name = model_name,
-        best_tune = fit$bestTune
-      )
-  }
-}
-
-saveRDS(
-  cv_predictions_all,
-  file.path(
-    "analysis_data",
-    "baseline_cv_predictions.rds"
-  )
-)
-
-# 14.17. Updated feature set comparison
-
-domain_fold_metrics <- do.call(
+plot_data <- do.call(
   rbind,
-  lapply(names(cv_predictions_all), function(model_name) {
+  lapply(plot_metrics, function(m) {
     
-    predictions <-
-      cv_predictions_all[[model_name]]$Domain_informed
-    
-    do.call(
-      rbind,
-      lapply(
-        split(predictions, predictions$Resample),
-        function(d) {
-          
-          data.frame(
-            model = model_name,
-            feature_set = "Domain_informed",
-            n_features = length(domain_informed_features),
-            Resample = d$Resample[1],
-            calculate_metrics(d)
-          )
-        }
-      )
+    data.frame(
+      model = final_comparison$model,
+      feature_set = final_comparison$feature_set,
+      metric = m,
+      value = final_comparison[[m]]
     )
   })
 )
 
-fold_metrics <- rbind(
-  subset(fold_metrics, feature_set != "Domain_informed"),
-  domain_fold_metrics
+plot_data$feature_set <- factor(
+  plot_data$feature_set,
+  levels = rev(overall_comparison$feature_set)
 )
 
-final_comparison <- aggregate(
-  fold_metrics[, metric_names],
-  by = fold_metrics[, c(
-    "model",
-    "feature_set",
-    "n_features"
-  )],
-  FUN = mean
+plot_data$metric <- factor(
+  plot_data$metric,
+  levels = plot_metrics
 )
 
-roc_sd <- aggregate(
-  ROC_AUC ~ model + feature_set,
-  data = fold_metrics,
-  FUN = sd
-)
+performance_plot <- ggplot2::ggplot(
+  plot_data,
+  ggplot2::aes(
+    x = feature_set,
+    y = value,
+    fill = model
+  )
+) +
+  ggplot2::geom_col(
+    position = "dodge"
+  ) +
+  ggplot2::coord_flip() +
+  ggplot2::facet_wrap(
+    ~ metric,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  ggplot2::labs(
+    title = "Cross-validated feature set performance",
+    x = NULL,
+    y = "Mean CV score",
+    fill = "Model"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    legend.position = "bottom"
+  )
 
-names(roc_sd)[3] <- "ROC_SD"
+print(performance_plot)
 
-final_comparison <- merge(
-  final_comparison,
-  roc_sd,
-  by = c("model", "feature_set")
-)
-
-final_comparison <- final_comparison[, c(
-  "model",
-  "feature_set",
-  "n_features",
-  "ROC_AUC",
-  "ROC_SD",
-  "Accuracy",
-  "Sensitivity",
-  "Specificity",
-  "Balanced_Accuracy",
-  "Precision_NonSerious",
-  "F1_NonSerious",
-  "AP_NonSerious"
-)]
-
-final_comparison <- final_comparison[
-  order(
-    final_comparison$model,
-    -final_comparison$ROC_AUC
-  ),
-]
-
-rownames(final_comparison) <- NULL
-
-overall_comparison <- aggregate(
-  final_comparison[, metric_names],
-  by = final_comparison[, c(
-    "feature_set",
-    "n_features"
-  )],
-  FUN = mean
-)
-
-overall_comparison <- overall_comparison[
-  order(-overall_comparison$ROC_AUC),
-]
-
-rownames(overall_comparison) <- NULL
-
-print(
-  subset(
-    final_comparison,
-    feature_set == "Domain_informed"
-  ),
-  row.names = FALSE,
-  digits = 4
-)
-
-print(
+complexity_plot <- ggplot2::ggplot(
   overall_comparison,
-  row.names = FALSE,
-  digits = 4
-)
+  ggplot2::aes(
+    x = n_features,
+    y = ROC_AUC,
+    label = feature_set
+  )
+) +
+  ggplot2::geom_point(size = 3) +
+  ggrepel::geom_text_repel(
+    size = 3,
+    seed = 2026
+  ) +
+  ggplot2::labs(
+    title = "Predictive performance and model complexity",
+    x = "Number of baseline features",
+    y = "Mean ROC-AUC across algorithms"
+  ) +
+  ggplot2::theme_minimal()
+
+print(complexity_plot)
+
+# 14.9. Results export
 
 saveRDS(
   final_comparison,
@@ -2148,4 +1756,82 @@ write.csv(
     "baseline_overall_comparison.csv"
   ),
   row.names = FALSE
+)
+
+write.csv(
+  feature_membership,
+  file.path(
+    "analysis_data",
+    "baseline_feature_membership.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  fold_metrics,
+  file.path(
+    "analysis_data",
+    "baseline_fold_metrics.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  list(
+    comparison_sets = comparison_sets,
+    comparison_models = comparison_models,
+    fold_indices = fold_indices,
+    train_ids = train_raw$primaryid,
+    test_ids = test_raw$primaryid,
+    seed = 2026,
+    threshold = 0.5
+  ),
+  file.path(
+    "analysis_data",
+    "baseline_comparison_metadata.rds"
+  )
+)
+
+ggplot2::ggsave(
+  file.path(
+    "analysis_data",
+    "baseline_performance.png"
+  ),
+  performance_plot,
+  width = 12,
+  height = 9,
+  dpi = 300
+)
+
+ggplot2::ggsave(
+  file.path(
+    "analysis_data",
+    "baseline_complexity.png"
+  ),
+  complexity_plot,
+  width = 10,
+  height = 6,
+  dpi = 300
+)
+
+# ============================================================
+# 15. FINAL BASELINE FEATURE SELECTION
+# ============================================================
+
+baseline_features <- comparison_sets$RF_top_10
+
+# RF_top_10 provided the strongest overall balance between
+# discrimination, minority-class performance and complexity.
+# The same baseline feature set is retained for all algorithms.
+# Final performance is evaluated on the independent test set
+# in the subsequent modeling stage.
+
+print(baseline_features)
+
+saveRDS(
+  baseline_features,
+  file.path(
+    "analysis_data",
+    "baseline_features.rds"
+  )
 )
