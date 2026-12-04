@@ -10,7 +10,20 @@
 # 1. PACKAGES AND REPRODUCIBILITY
 # ============================================================
 
-required <- c("data.table", "bit64", "caret")
+required <- c(
+  "data.table",
+  "bit64",
+  "caret",
+  "car",
+  "recipes",
+  "glmnet",
+  "pROC",
+  "randomForest",
+  "xgboost",
+  "ggplot2",
+  "ggrepel",
+  "plotROC"
+)
 
 missing_pkgs <- required[
   !vapply(required, requireNamespace, logical(1), quietly = TRUE)
@@ -235,6 +248,10 @@ missingness_results <- missingness_results[
 ]
 
 print(missingness_results, row.names = FALSE, digits = 4)
+
+# Missingness is significantly associated with seriousness
+# for five predictors after BH adjustment.
+# High missingness alone is not used as an exclusion criterion.
 
 # ============================================================
 # 7. NEAR-ZERO VARIANCE
@@ -505,10 +522,6 @@ alias(vif_model)$Complete
 
 # No exact multicollinearity was detected.
 
-if (!requireNamespace("car", quietly = TRUE)) {
-  install.packages("car")
-}
-
 gvif_results <- as.data.frame(car::vif(vif_model))
 
 gvif_results$feature <- rownames(gvif_results)
@@ -568,16 +581,6 @@ for (v in categorical_features) {
 # ============================================================
 # 11. LASSO FEATURE SELECTION
 # ============================================================
-
-required_lasso <- c("recipes", "glmnet", "pROC")
-
-missing_pkgs <- required_lasso[
-  !vapply(required_lasso, requireNamespace, logical(1), quietly = TRUE)
-]
-
-if (length(missing_pkgs)) {
-  stop("Install missing packages: ", paste(missing_pkgs, collapse = ", "))
-}
 
 lasso_data <- train_raw[, c("serious", candidate_features)]
 
@@ -714,16 +717,6 @@ lasso_excluded
 # ============================================================
 # 12. RANDOM FOREST VARIABLE IMPORTANCE
 # ============================================================
-
-required_rf <- c("randomForest", "recipes")
-
-missing_pkgs <- required_rf[
-  !vapply(required_rf, requireNamespace, logical(1), quietly = TRUE)
-]
-
-if (length(missing_pkgs)) {
-  stop("Install missing packages: ", paste(missing_pkgs, collapse = ", "))
-}
 
 rf_data <- train_raw[, c("serious", candidate_features)]
 
@@ -1391,6 +1384,14 @@ stopifnot(
   all(prediction_counts == 2 * nrow(train_raw))
 )
 
+stopifnot(
+  all(vapply(
+    cv_predictions_all,
+    function(x) length(x) == length(comparison_sets),
+    logical(1)
+  ))
+)
+
 for (models in cv_predictions_all) {
   
   for (predictions in models) {
@@ -1730,6 +1731,208 @@ complexity_plot <- ggplot2::ggplot(
 
 print(complexity_plot)
 
+
+# ROC curves for the leading feature sets.
+
+leading_sets <- c(
+  "Full",
+  "RF_top_10",
+  "Ablation_top_10",
+  "Quality_based",
+  "Domain_informed"
+)
+
+# Repeated validation probabilities are averaged per observation.
+# ROC and PR curves are descriptive and may differ from
+# mean fold-level performance metrics.
+
+curve_predictions <- do.call(
+  rbind,
+  lapply(names(cv_predictions_all), function(model_name) {
+    
+    do.call(
+      rbind,
+      lapply(leading_sets, function(nm) {
+        
+        d <- cv_predictions_all[[model_name]][[nm]]
+        
+        averaged <- aggregate(
+          cbind(Serious, NonSerious) ~ rowIndex + obs,
+          data = d,
+          FUN = mean
+        )
+        
+        averaged$model <- model_name
+        averaged$feature_set <- nm
+        
+        averaged
+      })
+    )
+  })
+)
+
+roc_plot <- ggplot2::ggplot(
+  curve_predictions,
+  ggplot2::aes(
+    d = as.integer(obs == "Serious"),
+    m = Serious,
+    colour = feature_set
+  )
+) +
+  plotROC::geom_roc(n.cuts = 0) +
+  ggplot2::geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    colour = "grey"
+  ) +
+  ggplot2::facet_wrap(~ model) +
+  ggplot2::labs(
+    title = "Cross-validated ROC curves",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    colour = "Feature set"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+
+print(roc_plot)
+
+# ROC curves largely overlap across the leading feature sets.
+# Random Forest and XGBoost show better discrimination than Ridge.
+
+# Precision-recall curves for the minority class.
+
+pr_data <- do.call(
+  rbind,
+  lapply(names(cv_predictions_all), function(model_name) {
+    
+    do.call(
+      rbind,
+      lapply(leading_sets, function(nm) {
+        
+        d <- subset(
+          curve_predictions,
+          model == model_name & feature_set == nm
+        )
+        
+        d <- d[order(-d$NonSerious), ]
+        
+        positive <- as.integer(d$obs == "NonSerious")
+        
+        endpoints <- which(
+          !duplicated(d$NonSerious, fromLast = TRUE)
+        )
+        
+        tp <- cumsum(positive)[endpoints]
+        
+        data.frame(
+          model = model_name,
+          feature_set = nm,
+          Recall = c(0, tp / sum(positive)),
+          Precision = c(1, tp / endpoints)
+        )
+      })
+    )
+  })
+)
+
+pr_plot <- ggplot2::ggplot(
+  pr_data,
+  ggplot2::aes(
+    x = Recall,
+    y = Precision,
+    colour = feature_set
+  )
+) +
+  ggplot2::geom_step(direction = "vh") +
+  ggplot2::geom_hline(
+    yintercept = mean(train_raw$serious == "NonSerious"),
+    linetype = "dashed",
+    colour = "grey"
+  ) +
+  ggplot2::facet_wrap(~ model) +
+  ggplot2::labs(
+    title = "Minority-class precision-recall curves",
+    x = "Recall",
+    y = "Precision",
+    colour = "Feature set"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+
+print(pr_plot)
+
+# RF_top_10 and Ablation_top_10 generally achieve higher
+# minority-class precision at low-to-moderate recall
+# for Random Forest and XGBoost.
+# Differences between feature sets are smaller for Ridge.
+
+# Performance variability across repeated CV folds.
+
+boxplot_metrics <- c(
+  "ROC_AUC",
+  "Balanced_Accuracy",
+  "F1_NonSerious",
+  "AP_NonSerious"
+)
+
+boxplot_data <- do.call(
+  rbind,
+  lapply(boxplot_metrics, function(m) {
+    
+    d <- subset(
+      fold_metrics,
+      feature_set %in% leading_sets
+    )
+    
+    data.frame(
+      model = d$model,
+      feature_set = d$feature_set,
+      metric = m,
+      value = d[[m]]
+    )
+  })
+)
+
+boxplot_data$metric <- factor(
+  boxplot_data$metric,
+  levels = boxplot_metrics
+)
+
+cv_boxplot <- ggplot2::ggplot(
+  boxplot_data,
+  ggplot2::aes(
+    x = feature_set,
+    y = value,
+    fill = feature_set
+  )
+) +
+  ggplot2::geom_boxplot() +
+  ggplot2::facet_grid(
+    metric ~ model,
+    scales = "free_y"
+  ) +
+  ggplot2::labs(
+    title = "Performance variability across CV folds",
+    x = NULL,
+    y = "CV score",
+    fill = "Feature set"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_blank(),
+    axis.ticks.x = ggplot2::element_blank(),
+    legend.position = "bottom"
+  )
+
+print(cv_boxplot)
+
+# ROC-AUC distributions overlap across the leading feature sets.
+# RF_top_10 shows higher median balanced accuracy and minority-class
+# F1 for Random Forest and XGBoost.
+# No feature set consistently dominates across all models and metrics.
+
 # 14.9. Results export
 
 saveRDS(
@@ -1814,16 +2017,47 @@ ggplot2::ggsave(
   dpi = 300
 )
 
+ggplot2::ggsave(
+  file.path("analysis_data", "baseline_roc_curves.png"),
+  roc_plot,
+  width = 12,
+  height = 6,
+  dpi = 300
+)
+
+ggplot2::ggsave(
+  file.path("analysis_data", "baseline_pr_curves.png"),
+  pr_plot,
+  width = 12,
+  height = 6,
+  dpi = 300
+)
+
+ggplot2::ggsave(
+  file.path("analysis_data", "baseline_cv_boxplots.png"),
+  cv_boxplot,
+  width = 12,
+  height = 9,
+  dpi = 300
+)
+
 # ============================================================
 # 15. FINAL BASELINE FEATURE SELECTION
 # ============================================================
 
 baseline_features <- comparison_sets$RF_top_10
 
-# RF_top_10 provided the strongest overall balance between
-# discrimination, minority-class performance and complexity.
-# The same baseline feature set is retained for all algorithms.
-# Final performance is evaluated on the independent test set
+stopifnot(
+  length(baseline_features) == 10,
+  all(baseline_features %in% candidate_features)
+)
+
+# RF_top_10 achieved the highest mean accuracy,
+# specificity, balanced accuracy, minority-class
+# precision, F1 and average precision.
+# Its mean ROC-AUC was only 0.0014 below the best set.
+# The same baseline predictors are retained for all models.
+# Final performance will be evaluated on the independent test set
 # in the subsequent modeling stage.
 
 print(baseline_features)
