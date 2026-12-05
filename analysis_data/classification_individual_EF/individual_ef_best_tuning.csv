@@ -1,0 +1,16 @@
+"model","feature_set","alpha","lambda","mtry","nrounds","max_depth"
+"Ridge","Baseline_therapy_type",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_pediatric_approval_status",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_age_from_approved_age",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_years_since_init_marketing_auth",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_years_since_pediatric_approval",0,0.00811130830789687,NA,NA,NA
+"Random_Forest","Baseline_therapy_type",NA,NA,7,NA,NA
+"Random_Forest","Baseline_pediatric_approval_status",NA,NA,4,NA,NA
+"Random_Forest","Baseline_age_from_approved_age",NA,NA,6,NA,NA
+"Random_Forest","Baseline_years_since_init_marketing_auth",NA,NA,6,NA,NA
+"Random_Forest","Baseline_years_since_pediatric_approval",NA,NA,7,NA,NA
+"XGBoost","Baseline_therapy_type",NA,NA,NA,100,6
+"XGBoost","Baseline_pediatric_approval_status",NA,NA,NA,100,6
+"XGBoost","Baseline_age_from_approved_age",NA,NA,NA,100,6
+"XGBoost","Baseline_years_since_init_marketing_auth",NA,NA,NA,100,6
+"XGBoost","Baseline_years_since_pediatric_approval",NA,NA,NA,100,6
