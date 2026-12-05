@@ -888,7 +888,6 @@ p <- ggplot2::ggplot(head(shap_summary, 20),
 ggplot2::ggsave(file.path(out_dir, "xgb_extended_shap_importance.png"),
                 p, width = 9, height = 6, dpi = 300)
 
-
 # ============================================================
 # 14. SAVE ANALYSIS METADATA AND SESSION INFORMATION
 # ============================================================
