@@ -1,0 +1,16 @@
+"model","feature_set","alpha","lambda","mtry","nrounds","max_depth"
+"Ridge","Baseline_plus_1_EF",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_plus_2_EF",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_plus_3_EF",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_plus_4_EF",0,0.00811130830789687,NA,NA,NA
+"Ridge","Baseline_plus_5_EF",0,0.00811130830789687,NA,NA,NA
+"Random_Forest","Baseline_plus_1_EF",NA,NA,6,NA,NA
+"Random_Forest","Baseline_plus_2_EF",NA,NA,5,NA,NA
+"Random_Forest","Baseline_plus_3_EF",NA,NA,6,NA,NA
+"Random_Forest","Baseline_plus_4_EF",NA,NA,10,NA,NA
+"Random_Forest","Baseline_plus_5_EF",NA,NA,11,NA,NA
+"XGBoost","Baseline_plus_1_EF",NA,NA,NA,100,6
+"XGBoost","Baseline_plus_2_EF",NA,NA,NA,100,4
+"XGBoost","Baseline_plus_3_EF",NA,NA,NA,100,4
+"XGBoost","Baseline_plus_4_EF",NA,NA,NA,100,4
+"XGBoost","Baseline_plus_5_EF",NA,NA,NA,100,4
