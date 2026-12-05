@@ -2069,3 +2069,119 @@ saveRDS(
     "baseline_features.rds"
   )
 )
+
+# ============================================================
+# 16. ADDITIONAL ANALYSIS: AGE CONTRIBUTION
+# ============================================================
+
+features_with_age <- unique(
+  c(baseline_features, "age_years")
+)
+
+features_with_age
+length(features_with_age)
+
+# Fit models with age using identical CV folds
+
+age_models <- list(
+  Ridge = fit_comparison_model(
+    features_with_age, "Ridge"
+  ),
+  
+  Random_Forest = fit_comparison_model(
+    features_with_age, "Random_Forest"
+  ),
+  
+  XGBoost = fit_xgb_model(features_with_age)
+)
+
+# Calculate fold-level performance metrics
+
+age_fold_metrics <- do.call(
+  rbind,
+  lapply(names(age_models), function(model_name) {
+    
+    predictions <- age_models[[model_name]]$pred
+    
+    do.call(
+      rbind,
+      lapply(
+        split(predictions, predictions$Resample),
+        function(d) {
+          data.frame(
+            model = model_name,
+            Resample = d$Resample[1],
+            calculate_metrics(d)
+          )
+        }
+      )
+    )
+  })
+)
+
+# Compare performance with and without age
+
+age_comparison <- do.call(
+  rbind,
+  lapply(names(age_models), function(model_name) {
+    
+    without_age <- subset(
+      final_comparison,
+      model == model_name & feature_set == "RF_top_10"
+    )
+    
+    with_age <- subset(
+      age_fold_metrics,
+      model == model_name
+    )
+    
+    data.frame(
+      model = model_name,
+      metric = metric_names,
+      without_age = as.numeric(
+        without_age[1, metric_names]
+      ),
+      with_age = colMeans(with_age[, metric_names])
+    )
+  })
+)
+
+age_comparison$delta <-
+  age_comparison$with_age - age_comparison$without_age
+
+print(age_comparison, row.names = FALSE, digits = 4)
+
+# Visualize the incremental contribution of age
+
+ggplot2::ggplot(
+  age_comparison,
+  ggplot2::aes(
+    x = metric,
+    y = delta,
+    fill = model
+  )
+) +
+  ggplot2::geom_col(position = "dodge") +
+  ggplot2::geom_hline(
+    yintercept = 0,
+    linetype = "dashed"
+  ) +
+  ggplot2::coord_flip() +
+  ggplot2::labs(
+    title = "Incremental predictive contribution of age",
+    subtitle = "RF_top_10 + age vs. RF_top_10",
+    x = NULL,
+    y = "Change in mean CV performance",
+    fill = "Model"
+  ) +
+  ggplot2::theme_minimal()
+
+# Mean performance across three algorithms
+
+age_overall <- aggregate(
+  cbind(without_age, with_age, delta) ~ metric,
+  data = age_comparison,
+  FUN = mean
+)
+
+print(age_overall, row.names = FALSE, digits = 4)
