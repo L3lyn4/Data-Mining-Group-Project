@@ -388,7 +388,10 @@ fit_and_predict <- function(features, model_name, tune) {
       verbose = 0
     )
 
-    return(as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test))))
+    return(list(
+      prob = as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test))),
+      model = list(booster = booster, recipe = prepped)
+    ))
   }
 
   no_resampling <- caret::trainControl(
@@ -422,21 +425,37 @@ fit_and_predict <- function(features, model_name, tune) {
     )
   }
 
-  as.numeric(predict(fit, newdata = test_data, type = "prob")[, "Serious"])
+  list(
+    prob = as.numeric(predict(fit, newdata = test_data, type = "prob")[, "Serious"]),
+    model = fit
+  )
 }
+
+final_fits <- lapply(
+  setNames(names(feature_sets), names(feature_sets)),
+  function(scenario) {
+    lapply(
+      setNames(model_names, model_names),
+      function(model_name) {
+
+        cat("Fitting:", scenario, "-", model_name, "\n")
+
+        fit_and_predict(
+          feature_sets[[scenario]],
+          model_name,
+          best_tunes[[scenario]][[model_name]]
+        )
+      }
+    )
+  }
+)
 
 test_predictions <- rbindlist(
   lapply(names(feature_sets), function(scenario) {
     rbindlist(
       lapply(model_names, function(model_name) {
 
-        cat("Fitting:", scenario, "-", model_name, "\n")
-
-        prob <- fit_and_predict(
-          feature_sets[[scenario]],
-          model_name,
-          best_tunes[[scenario]][[model_name]]
-        )
+        prob <- final_fits[[scenario]][[model_name]]$prob
 
         stopifnot(length(prob) == nrow(test_ef), !anyNA(prob))
 
@@ -892,6 +911,18 @@ saveRDS(
     seed = 2026
   ),
   file.path(output_dir, "test_metadata.rds")
+)
+
+# Fitted models and the exact test data, used by
+# 08_model_interpretability.R.
+
+saveRDS(
+  list(
+    models = lapply(final_fits, function(fits) lapply(fits, `[[`, "model")),
+    feature_sets = feature_sets,
+    test_data = test_ef
+  ),
+  file.path(output_dir, "test_models.rds")
 )
 
 writeLines(
