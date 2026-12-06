@@ -38,6 +38,10 @@ n_bootstrap <- 2000
 output_dir <- "analysis_data/test_set_evaluation"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
+# Persist final fitted models for the separate interpretability script.
+model_dir <- file.path(output_dir, "models")
+dir.create(model_dir, showWarnings = FALSE, recursive = TRUE)
+
 # ============================================================
 # 2. DATA AND PREVIOUS RESULTS LOADING
 # ============================================================
@@ -360,7 +364,9 @@ xgb_matrix <- function(prepped_recipe, data) {
   x
 }
 
-fit_and_predict <- function(features, model_name, tune) {
+fit_and_predict <- function(features, model_name, tune, scenario) {
+
+  model_key <- paste(scenario, model_name, sep = "_")
 
   train_data <- train_ef[, c("serious", features)]
   test_data <- test_ef[, c("serious", features)]
@@ -388,7 +394,17 @@ fit_and_predict <- function(features, model_name, tune) {
       verbose = 0
     )
 
-    return(as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test))))
+    prob <- as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test)))
+
+    xgboost::xgb.save(booster, file.path(model_dir, paste0(model_key, ".json")))
+    saveRDS(
+      list(recipe = prepped, features = features, tune = tune,
+           x_test = x_test, test_ids = test_ef$primaryid,
+           positive_class = "Serious"),
+      file.path(model_dir, paste0(model_key, "_preprocessing.rds"))
+    )
+
+    return(prob)
   }
 
   no_resampling <- caret::trainControl(
@@ -422,6 +438,8 @@ fit_and_predict <- function(features, model_name, tune) {
     )
   }
 
+  saveRDS(fit, file.path(model_dir, paste0(model_key, ".rds")))
+
   as.numeric(predict(fit, newdata = test_data, type = "prob")[, "Serious"])
 }
 
@@ -435,7 +453,8 @@ test_predictions <- rbindlist(
         prob <- fit_and_predict(
           feature_sets[[scenario]],
           model_name,
-          best_tunes[[scenario]][[model_name]]
+          best_tunes[[scenario]][[model_name]],
+          scenario = scenario
         )
 
         stopifnot(length(prob) == nrow(test_ef), !anyNA(prob))
@@ -898,3 +917,4 @@ writeLines(
   capture.output(sessionInfo()),
   file.path(output_dir, "r_session_info.txt")
 )
+
