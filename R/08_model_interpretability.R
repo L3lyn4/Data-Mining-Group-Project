@@ -1,31 +1,15 @@
 # ============================================================
 # MODEL INTERPRETABILITY
 # ============================================================
+# Requires the updated 07_test_set_evaluation.R outputs.
+# No model fitting, tuning, or changes to the held-out split.
 
-# Objective:
-# Explain the final models evaluated in 07_test_set_evaluation.R
-# for the three agreed scenarios:
-#   1. Baseline (RF_top_10)
-#   2. Baseline + years_since_init_marketing_auth
-#   3. Baseline + all five engineered features
-
-# Methods:
-#   - TreeSHAP for XGBoost: contribution of each predictor to each
-#     test-set prediction (log-odds scale), summed per original feature.
-#   - Permutation importance for all three algorithms: decrease in
-#     test-set ROC-AUC when one original feature is randomly shuffled.
-
-# Models are loaded from 07, not refitted, so explanations refer to
-# exactly the evaluated models. Interpretation does not influence
-# model selection. SHAP and permutation importance describe model
+# Sections 1-3: SHAP for the Baseline + all EF XGBoost model and
+# built-in tree importance for all three scenarios.
+# Sections 4-8: SHAP summed per original feature for all three
+# scenarios, permutation importance for all three algorithms,
+# and figures. SHAP and permutation importance describe model
 # behaviour, not causal effects.
-
-# Requires analysis_data/test_set_evaluation/test_models.rds
-# (run 07_test_set_evaluation.R first).
-
-# ============================================================
-# 1. PACKAGES AND SETTINGS
-# ============================================================
 
 library(data.table)
 library(bit64)
@@ -36,99 +20,193 @@ library(randomForest)
 library(xgboost)
 library(ggplot2)
 
-set.seed(2026)
-
-n_permutations <- 20
-
+input_dir <- "analysis_data/test_set_evaluation"
+model_dir <- file.path(input_dir, "models")
 output_dir <- "analysis_data/model_interpretability"
-dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
+metadata <- readRDS(file.path(input_dir, "test_metadata.rds"))
+predictions <- fread(file.path(input_dir, "test_predictions.csv"),
+                     colClasses = c(primaryid = "character"))
+scenario <- "Baseline_plus_all_EF"
+key <- paste(scenario, "XGBoost", sep = "_")
+
+# ============================================================
+# 1. LOAD AND VERIFY THE FINAL EXTENDED XGBOOST MODEL
+# ============================================================
+
+booster <- xgboost::xgb.load(file.path(model_dir, paste0(key, ".json")))
+artifact <- readRDS(file.path(model_dir, paste0(key, "_preprocessing.rds")))
+x_test <- artifact$x_test
+
+reference <- predictions[feature_set == scenario & model == "XGBoost"]
+stopifnot(
+  identical(artifact$features, metadata$feature_sets[[scenario]]),
+  identical(artifact$tune, metadata$hyperparameters[[scenario]][["XGBoost"]]),
+  identical(as.character(artifact$test_ids), as.character(metadata$test_ids)),
+  !anyDuplicated(reference$primaryid),
+  setequal(reference$primaryid, as.character(artifact$test_ids)),
+  nrow(x_test) == length(artifact$test_ids),
+  artifact$positive_class == "Serious",
+  all(is.finite(x_test))
+)
+reference <- reference[match(as.character(artifact$test_ids), primaryid)]
+dtest <- xgboost::xgb.DMatrix(x_test)
+prob <- as.numeric(predict(booster, dtest))
+stopifnot(max(abs(prob - reference$prob_serious)) < 1e-6)
+
+# ============================================================
+# 2. SHAP: ENCODED PREDICTORS
+# ============================================================
+# Contributions are on the Serious-class log-odds scale.
+# Mean absolute SHAP measures magnitude, not direction or causality.
+
+contributions <- as.matrix(predict(booster, dtest, predcontrib = TRUE))
+margin <- as.numeric(predict(booster, dtest, outputmargin = TRUE))
+stopifnot(nrow(contributions) == nrow(x_test),
+          ncol(contributions) == ncol(x_test) + 1L,
+          max(abs(rowSums(contributions) - margin)) < 1e-3)
+shap <- contributions[, seq_len(ncol(x_test)), drop = FALSE]
+colnames(shap) <- colnames(x_test)
+
+shap_summary <- data.table(
+  feature = colnames(shap),
+  mean_absolute_SHAP = colMeans(abs(shap))
+)
+setorder(shap_summary, -mean_absolute_SHAP, feature)
+shap_summary[, rank := seq_len(.N)]
+fwrite(shap_summary, file.path(output_dir, "xgb_extended_shap_summary.csv"))
+
+p <- ggplot(head(shap_summary, 20),
+            aes(x = reorder(feature, mean_absolute_SHAP), y = mean_absolute_SHAP)) +
+  geom_col() + coord_flip() +
+  labs(x = NULL, y = "Mean absolute SHAP (log-odds)",
+       title = "Extended XGBoost: test-set SHAP importance") +
+  theme_minimal()
+ggsave(file.path(output_dir, "xgb_extended_shap_importance.png"),
+       p, width = 9, height = 6, dpi = 300)
+
+# ============================================================
+# 3. TREE FEATURE IMPORTANCE
+# ============================================================
+# XGBoost: split gain. RF: mean decrease in Gini impurity.
+# These measures are not numerically comparable to each other or SHAP.
+# RF in script 07 was fitted with importance = FALSE, so OOB
+# permutation importance is not available; Gini is retained instead.
+
+importance <- rbindlist(lapply(names(metadata$feature_sets), function(s) {
+  xgb_key <- paste(s, "XGBoost", sep = "_")
+  xgb_model <- xgboost::xgb.load(file.path(model_dir, paste0(xgb_key, ".json")))
+  xgb_artifact <- readRDS(file.path(model_dir, paste0(xgb_key, "_preprocessing.rds")))
+  vi_xgb <- xgboost::xgb.importance(
+    feature_names = colnames(xgb_artifact$x_test), model = xgb_model
+  )
+  xgb_table <- data.table(feature_set = s, model = "XGBoost",
+                          feature = vi_xgb$Feature, importance = vi_xgb$Gain,
+                          measure = "Gain")
+
+  rf_key <- paste(s, "Random_Forest", sep = "_")
+  rf <- readRDS(file.path(model_dir, paste0(rf_key, ".rds")))
+  vi_rf <- randomForest::importance(rf$finalModel, type = 2)
+  rf_table <- data.table(feature_set = s, model = "Random_Forest",
+                         feature = rownames(vi_rf), importance = as.numeric(vi_rf[, 1]),
+                         measure = "MeanDecreaseGini")
+  rbindlist(list(xgb_table, rf_table))
+}), fill = TRUE)
+setorder(importance, feature_set, model, -importance)
+fwrite(importance, file.path(output_dir, "tree_feature_importance.csv"))
+
+# ============================================================
+# 4. TEST DATA AND ALL FINAL MODELS
+# ============================================================
+# Raw test data are needed for permutation importance.
+# Preparation is identical to 07_test_set_evaluation.R.
+
+ef_data <- as.data.frame(readRDS("analysis_data/analysis_data_engineered.rds"))
+ef_data$malignancy_group <- NULL
+ef_data$primaryid <- as.character(ef_data$primaryid)
+ef_data$report_date <- as.Date(as.character(ef_data$fda_dt), format = "%Y%m%d")
+ef_data$report_year <- as.integer(format(ef_data$report_date, "%Y"))
+ef_data$serious <- factor(
+  ifelse(ef_data$serious == 1, "Serious", "NonSerious"),
+  levels = c("Serious", "NonSerious")
+)
+ef_data$pediatric_approval_status <- as.factor(ef_data$pediatric_approval_status)
+
+test_ids <- as.character(metadata$test_ids)
+test_ef <- ef_data[match(test_ids, ef_data$primaryid), , drop = FALSE]
+stopifnot(identical(test_ef$primaryid, test_ids), nrow(test_ef) == 822)
+
+model_names <- c("Ridge", "Random_Forest", "XGBoost")
 scenario_labels <- c(
   Baseline = "Baseline",
   Baseline_plus_init_auth = "Baseline + 1 EF",
   Baseline_plus_all_EF = "Baseline + all EF"
 )
-
-# ============================================================
-# 2. LOAD MODELS AND TEST DATA
-# ============================================================
-
-saved <- readRDS("analysis_data/test_set_evaluation/test_models.rds")
-
-models <- saved$models
-feature_sets <- saved$feature_sets
-test_ef <- saved$test_data
-
-test_predictions <- fread(
-  "analysis_data/test_set_evaluation/test_predictions.csv",
-  colClasses = c(primaryid = "character")
-)
-
-model_names <- c("Ridge", "Random_Forest", "XGBoost")
-
-stopifnot(
-  identical(names(models), names(scenario_labels)),
-  all(sapply(models, function(m) identical(names(m), model_names))),
-  nrow(test_ef) == 822,
-  identical(levels(test_ef$serious), c("Serious", "NonSerious"))
-)
-
-# ============================================================
-# 3. PREDICTION FUNCTIONS AND REPRODUCIBILITY CHECK
-# ============================================================
+stopifnot(identical(names(metadata$feature_sets), names(scenario_labels)))
 
 xgb_matrix <- function(prepped_recipe, data) {
-
   baked <- recipes::bake(prepped_recipe, new_data = data)
-
   x <- as.matrix(baked[, names(baked) != "serious"])
   storage.mode(x) <- "double"
-
   stopifnot(all(is.finite(x)))
-
   x
 }
 
-predict_serious <- function(model, model_name, data) {
+load_final_model <- function(s, m) {
+  k <- paste(s, m, sep = "_")
+  if (m == "XGBoost") {
+    return(list(
+      booster = xgboost::xgb.load(file.path(model_dir, paste0(k, ".json"))),
+      artifact = readRDS(file.path(model_dir, paste0(k, "_preprocessing.rds")))
+    ))
+  }
+  readRDS(file.path(model_dir, paste0(k, ".rds")))
+}
 
-  if (model_name == "XGBoost") {
-    x <- xgb_matrix(model$recipe, data)
+predict_serious <- function(model, m, data) {
+  if (m == "XGBoost") {
+    x <- xgb_matrix(model$artifact$recipe, data)
     return(as.numeric(predict(model$booster, xgboost::xgb.DMatrix(x))))
   }
-
   as.numeric(predict(model, newdata = data, type = "prob")[, "Serious"])
 }
 
-# Mann-Whitney ROC-AUC with Serious as the positive class.
+final_models <- lapply(
+  setNames(names(scenario_labels), names(scenario_labels)),
+  function(s) lapply(setNames(model_names, model_names), function(m) load_final_model(s, m))
+)
 
-roc_auc <- function(obs, prob) {
-  pos <- obs == "Serious"
-  r <- rank(prob)
-  (sum(r[pos]) - sum(pos) * (sum(pos) + 1) / 2) / (sum(pos) * sum(!pos))
-}
+# Loaded models must reproduce the 07 test-set predictions, and the
+# rebuilt test data must reproduce the saved XGBoost input matrices.
 
-# Loaded models must reproduce the 07 predictions exactly.
-
-for (scenario in names(models)) {
-  for (model_name in model_names) {
-
-    test_data <- test_ef[, c("serious", feature_sets[[scenario]])]
-    prob <- predict_serious(models[[scenario]][[model_name]], model_name, test_data)
-
-    saved_prob <- test_predictions[
-      feature_set == scenario & model == model_name
-    ][match(test_ef$primaryid, primaryid), prob_serious]
-
-    stopifnot(max(abs(prob - saved_prob)) < 1e-6)
+for (s in names(final_models)) {
+  test_data <- test_ef[, c("serious", metadata$feature_sets[[s]])]
+  stopifnot(identical(
+    xgb_matrix(final_models[[s]]$XGBoost$artifact$recipe, test_data),
+    final_models[[s]]$XGBoost$artifact$x_test
+  ))
+  for (m in model_names) {
+    saved_prob <- predictions[feature_set == s & model == m][
+      match(test_ids, primaryid), prob_serious
+    ]
+    stopifnot(max(abs(predict_serious(final_models[[s]][[m]], m, test_data) - saved_prob)) < 1e-6)
   }
 }
 
-message("Loaded models reproduce the 07 test-set predictions.")
+message("All nine final models reproduce the 07 test-set predictions.")
+
+# Mann-Whitney ROC-AUC with Serious as the positive class.
+
+roc_auc <- function(obs, p) {
+  pos <- obs == "Serious"
+  r <- rank(p)
+  (sum(r[pos]) - sum(pos) * (sum(pos) + 1) / 2) / (sum(pos) * sum(!pos))
+}
 
 # ============================================================
-# 4. XGBOOST TREESHAP
+# 5. SHAP PER ORIGINAL FEATURE: ALL THREE SCENARIOS
 # ============================================================
-
 # Encoded columns (one-hot levels, missingness indicators) are mapped
 # back to their original feature. SHAP values are additive, so the
 # contribution of an original feature is the sum over its columns.
@@ -145,73 +223,61 @@ map_to_feature <- function(columns, features) {
   }, character(1))
 }
 
-shap_results <- lapply(names(models), function(scenario) {
+shap_results <- lapply(names(final_models), function(s) {
 
-  model <- models[[scenario]]$XGBoost
-  features <- feature_sets[[scenario]]
-  test_data <- test_ef[, c("serious", features)]
+  model <- final_models[[s]]$XGBoost
+  x_s <- model$artifact$x_test
+  dmat <- xgboost::xgb.DMatrix(x_s)
 
-  x_test <- xgb_matrix(model$recipe, test_data)
+  contrib <- as.matrix(predict(model$booster, dmat, predcontrib = TRUE))
+  stopifnot(max(abs(rowSums(contrib) -
+                      predict(model$booster, dmat, outputmargin = TRUE))) < 1e-3)
 
-  shap <- predict(
-    model$booster,
-    xgboost::xgb.DMatrix(x_test),
-    predcontrib = TRUE
-  )
+  contrib <- contrib[, seq_len(ncol(x_s)), drop = FALSE]
+  colnames(contrib) <- colnames(x_s)
 
-  bias_col <- intersect(c("BIAS", "(Intercept)"), colnames(shap))
-  stopifnot(length(bias_col) == 1)
-
-  # Reference value plus contributions equals the predicted log-odds.
-
-  prob <- predict(model$booster, xgboost::xgb.DMatrix(x_test))
-  stopifnot(max(abs(rowSums(shap) - qlogis(prob))) < 1e-3)
-
-  shap <- shap[, colnames(shap) != bias_col, drop = FALSE]
-  stopifnot(identical(colnames(shap), colnames(x_test)))
-
-  feature_of <- map_to_feature(colnames(shap), features)
+  feature_of <- map_to_feature(colnames(contrib), metadata$feature_sets[[s]])
   stopifnot(!anyNA(feature_of))
 
-  shap_by_feature <- sapply(
+  by_feature <- sapply(
     split(seq_along(feature_of), feature_of),
-    function(j) rowSums(shap[, j, drop = FALSE])
+    function(j) rowSums(contrib[, j, drop = FALSE])
   )
 
-  is_binary <- apply(x_test, 2, function(v) all(v %in% c(0, 1)))
+  is_binary <- apply(x_s, 2, function(v) all(v %in% c(0, 1)))
 
   # Direction: mean SHAP among reports with the level present
   # (binary columns) or rank correlation with the value (numeric).
 
   columns <- data.table(
-    feature_set = scenario,
-    column = colnames(shap),
+    feature_set = s,
+    column = colnames(contrib),
     feature = feature_of,
-    mean_abs_SHAP = colMeans(abs(shap)),
-    n_present = ifelse(is_binary, colSums(x_test == 1), NA_real_),
-    mean_SHAP_when_present = vapply(seq_len(ncol(shap)), function(j) {
-      if (!is_binary[j] || !any(x_test[, j] == 1)) return(NA_real_)
-      mean(shap[x_test[, j] == 1, j])
+    mean_abs_SHAP = colMeans(abs(contrib)),
+    n_present = ifelse(is_binary, colSums(x_s == 1), NA_real_),
+    mean_SHAP_when_present = vapply(seq_len(ncol(contrib)), function(j) {
+      if (!is_binary[j] || !any(x_s[, j] == 1)) return(NA_real_)
+      mean(contrib[x_s[, j] == 1, j])
     }, numeric(1)),
-    spearman_value_vs_SHAP = vapply(seq_len(ncol(shap)), function(j) {
-      if (is_binary[j] || sd(x_test[, j]) == 0) return(NA_real_)
-      suppressWarnings(cor(x_test[, j], shap[, j], method = "spearman"))
+    spearman_value_vs_SHAP = vapply(seq_len(ncol(contrib)), function(j) {
+      if (is_binary[j] || sd(x_s[, j]) == 0) return(NA_real_)
+      suppressWarnings(cor(x_s[, j], contrib[, j], method = "spearman"))
     }, numeric(1))
   )
 
   list(
     features = data.table(
-      feature_set = scenario,
-      feature = colnames(shap_by_feature),
-      mean_abs_SHAP = colMeans(abs(shap_by_feature))
+      feature_set = s,
+      feature = colnames(by_feature),
+      mean_abs_SHAP = colMeans(abs(by_feature))
     ),
     columns = columns,
-    shap = shap,
-    x_test = x_test
+    shap = contrib,
+    x_test = x_s
   )
 })
 
-names(shap_results) <- names(models)
+names(shap_results) <- names(final_models)
 
 shap_features <- rbindlist(lapply(shap_results, `[[`, "features"))
 shap_features[, rank := frank(-mean_abs_SHAP), by = feature_set]
@@ -227,48 +293,43 @@ print(
   digits = 3
 )
 
-# Country of occurrence and reaction count dominate in all scenarios.
-# Engineered features gain SHAP importance mainly at the expense of
-# drug identity and report year, from which they are partly derived.
-
 # ============================================================
-# 5. PERMUTATION IMPORTANCE
+# 6. PERMUTATION IMPORTANCE: ALL THREE ALGORITHMS
 # ============================================================
-
 # Each original feature is shuffled across test reports while the
 # others are kept fixed; all encoded columns of that feature are
 # therefore permuted jointly. Importance = full-model ROC-AUC minus
-# the mean ROC-AUC over the permutations.
+# the mean ROC-AUC over the permutations. Unlike built-in importance,
+# this measure is comparable across algorithms.
 
-permutation_importance <- rbindlist(lapply(names(models), function(scenario) {
+n_permutations <- 20
 
-  features <- feature_sets[[scenario]]
+permutation_importance <- rbindlist(lapply(names(final_models), function(s) {
+
+  features <- metadata$feature_sets[[s]]
   test_data <- test_ef[, c("serious", features)]
 
-  rbindlist(lapply(model_names, function(model_name) {
+  rbindlist(lapply(model_names, function(m) {
 
-    model <- models[[scenario]][[model_name]]
-    full_auc <- roc_auc(
-      test_data$serious,
-      predict_serious(model, model_name, test_data)
-    )
+    model <- final_models[[s]][[m]]
+    full_auc <- roc_auc(test_data$serious, predict_serious(model, m, test_data))
 
-    message("Permutation importance: ", scenario, " - ", model_name)
+    message("Permutation importance: ", s, " - ", m)
 
-    rbindlist(lapply(features, function(feature) {
+    rbindlist(lapply(features, function(f) {
 
       set.seed(2026)
 
       permuted_auc <- vapply(seq_len(n_permutations), function(i) {
         shuffled <- test_data
-        shuffled[[feature]] <- sample(shuffled[[feature]])
-        roc_auc(shuffled$serious, predict_serious(model, model_name, shuffled))
+        shuffled[[f]] <- sample(shuffled[[f]])
+        roc_auc(shuffled$serious, predict_serious(model, m, shuffled))
       }, numeric(1))
 
       data.table(
-        feature_set = scenario,
-        model = model_name,
-        feature = feature,
+        feature_set = s,
+        model = m,
+        feature = f,
         full_ROC_AUC = full_auc,
         mean_AUC_decrease = full_auc - mean(permuted_auc),
         sd_AUC_decrease = sd(full_auc - permuted_auc)
@@ -277,11 +338,7 @@ permutation_importance <- rbindlist(lapply(names(models), function(scenario) {
   }))
 }))
 
-permutation_importance[
-  ,
-  rank := frank(-mean_AUC_decrease),
-  by = .(feature_set, model)
-]
+permutation_importance[, rank := frank(-mean_AUC_decrease), by = .(feature_set, model)]
 setorder(permutation_importance, feature_set, model, rank)
 
 print(
@@ -293,13 +350,8 @@ print(
   digits = 3
 )
 
-# Shuffling country reduces ROC-AUC by 0.20-0.28 in all models.
-# In Random Forest, shuffling years_since_init_marketing_auth reduces
-# ROC-AUC by 0.011 (Baseline + 1 EF); each other engineered feature
-# by less than 0.004.
-
 # ============================================================
-# 6. VISUALIZATION
+# 7. FIGURES
 # ============================================================
 
 feature_order <- shap_features[
@@ -307,10 +359,10 @@ feature_order <- shap_features[
 ][order(mean_abs_SHAP), feature]
 
 plot_shap <- copy(shap_features)
-plot_shap[, scenario := factor(scenario_labels[feature_set], levels = scenario_labels)]
+plot_shap[, scenario_label := factor(scenario_labels[feature_set], levels = scenario_labels)]
 plot_shap[, feature := factor(feature, levels = feature_order)]
 
-p_shap <- ggplot(plot_shap, aes(x = feature, y = mean_abs_SHAP, fill = scenario)) +
+p_shap <- ggplot(plot_shap, aes(x = feature, y = mean_abs_SHAP, fill = scenario_label)) +
   geom_col(position = position_dodge(width = 0.85, preserve = "single"), width = 0.8) +
   coord_flip() +
   labs(
@@ -323,14 +375,12 @@ p_shap <- ggplot(plot_shap, aes(x = feature, y = mean_abs_SHAP, fill = scenario)
   theme_minimal(base_size = 12) +
   theme(legend.position = "bottom")
 
-print(p_shap)
-
 plot_perm <- copy(permutation_importance)
-plot_perm[, scenario := factor(scenario_labels[feature_set], levels = scenario_labels)]
+plot_perm[, scenario_label := factor(scenario_labels[feature_set], levels = scenario_labels)]
 plot_perm[, feature := factor(feature, levels = feature_order)]
 plot_perm[, model := factor(gsub("_", " ", model), levels = c("Ridge", "Random Forest", "XGBoost"))]
 
-p_perm <- ggplot(plot_perm, aes(x = feature, y = mean_AUC_decrease, fill = scenario)) +
+p_perm <- ggplot(plot_perm, aes(x = feature, y = mean_AUC_decrease, fill = scenario_label)) +
   geom_col(position = position_dodge(width = 0.85, preserve = "single"), width = 0.8) +
   geom_hline(yintercept = 0, linewidth = 0.3) +
   coord_flip() +
@@ -346,21 +396,19 @@ p_perm <- ggplot(plot_perm, aes(x = feature, y = mean_AUC_decrease, fill = scena
   theme_minimal(base_size = 12) +
   theme(legend.position = "bottom")
 
-print(p_perm)
+# SHAP values per test report for the 15 most influential encoded
+# columns. Colour is 0/1 for indicator columns and the within-column
+# rank (0-1) for numeric columns.
 
-# SHAP summary (beeswarm-style) for the 15 most influential encoded
-# columns: each point is one test report. Colour is 0/1 for indicator
-# columns and the within-column rank (0-1) for numeric columns.
+summary_data <- rbindlist(lapply(c("Baseline", "Baseline_plus_init_auth"), function(s) {
 
-summary_data <- rbindlist(lapply(c("Baseline", "Baseline_plus_init_auth"), function(scenario) {
-
-  res <- shap_results[[scenario]]
-  top <- shap_columns[feature_set == scenario][order(-mean_abs_SHAP)][1:15, column]
+  res <- shap_results[[s]]
+  top <- shap_columns[feature_set == s][order(-mean_abs_SHAP)][1:15, column]
 
   rbindlist(lapply(top, function(col) {
     v <- res$x_test[, col]
     data.table(
-      scenario = scenario_labels[[scenario]],
+      scenario_label = scenario_labels[[s]],
       column = col,
       SHAP = res$shap[, col],
       value = if (all(v %in% c(0, 1))) v else (rank(v) - 1) / (length(v) - 1),
@@ -369,8 +417,8 @@ summary_data <- rbindlist(lapply(c("Baseline", "Baseline_plus_init_auth"), funct
   }))
 }))
 
-summary_data[, scenario := factor(scenario, levels = scenario_labels[1:2])]
-summary_data[, column_label := reorder(paste(column, scenario, sep = "___"), importance)]
+summary_data[, scenario_label := factor(scenario_label, levels = scenario_labels[1:2])]
+summary_data[, column_label := reorder(paste(column, scenario_label, sep = "___"), importance)]
 
 p_summary <- ggplot(summary_data, aes(x = SHAP, y = column_label, colour = value)) +
   geom_vline(xintercept = 0, linewidth = 0.3) +
@@ -378,7 +426,7 @@ p_summary <- ggplot(summary_data, aes(x = SHAP, y = column_label, colour = value
   scale_y_discrete(labels = function(x) sub("___.*$", "", x)) +
   scale_colour_gradient(low = "#2c7bb6", high = "#d7191c", breaks = c(0, 1),
                         labels = c("low / absent", "high / present")) +
-  facet_wrap(~ scenario, scales = "free_y") +
+  facet_wrap(~ scenario_label, scales = "free_y") +
   labs(
     title = "XGBoost: SHAP values per test report",
     subtitle = "Positive values push towards Serious, negative towards NonSerious",
@@ -389,10 +437,8 @@ p_summary <- ggplot(summary_data, aes(x = SHAP, y = column_label, colour = value
   theme_minimal(base_size = 11) +
   theme(legend.position = "bottom")
 
-print(p_summary)
-
 # ============================================================
-# 7. RESULTS EXPORT
+# 8. EXPORT OF ALL-SCENARIO RESULTS
 # ============================================================
 
 fwrite(shap_features, file.path(output_dir, "xgb_shap_feature_importance.csv"))
@@ -406,17 +452,19 @@ ggsave(file.path(output_dir, "permutation_importance.png"), p_perm,
 ggsave(file.path(output_dir, "xgb_shap_summary.png"), p_summary,
        width = 13, height = 7, dpi = 300)
 
-saveRDS(
-  list(
-    feature_sets = feature_sets,
-    models = model_names,
-    n_permutations = n_permutations,
-    seed = 2026
-  ),
-  file.path(output_dir, "interpretability_metadata.rds")
-)
+# ============================================================
+# 9. SAVE METADATA AND INSPECT RESULTS
+# ============================================================
 
-writeLines(
-  capture.output(sessionInfo()),
-  file.path(output_dir, "r_session_info.txt")
-)
+saveRDS(list(feature_set = scenario, features = artifact$features,
+             hyperparameters = artifact$tune, test_ids = artifact$test_ids,
+             positive_class = "Serious", shap_scale = "log-odds",
+             max_prediction_difference = max(abs(prob - reference$prob_serious)),
+             source_model = key,
+             all_feature_sets = metadata$feature_sets,
+             n_permutations = n_permutations,
+             permutation_seed = 2026),
+        file.path(output_dir, "interpretability_metadata.rds"))
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "r_session_info.txt"))
+print(head(shap_summary, 20))
+message("Interpretability results saved to: ", normalizePath(output_dir))

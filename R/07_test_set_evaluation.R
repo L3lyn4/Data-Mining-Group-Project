@@ -38,6 +38,10 @@ n_bootstrap <- 2000
 output_dir <- "analysis_data/test_set_evaluation"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
+# Persist final fitted models for the separate interpretability script.
+model_dir <- file.path(output_dir, "models")
+dir.create(model_dir, showWarnings = FALSE, recursive = TRUE)
+
 # ============================================================
 # 2. DATA AND PREVIOUS RESULTS LOADING
 # ============================================================
@@ -360,7 +364,9 @@ xgb_matrix <- function(prepped_recipe, data) {
   x
 }
 
-fit_and_predict <- function(features, model_name, tune) {
+fit_and_predict <- function(features, model_name, tune, scenario) {
+
+  model_key <- paste(scenario, model_name, sep = "_")
 
   train_data <- train_ef[, c("serious", features)]
   test_data <- test_ef[, c("serious", features)]
@@ -388,10 +394,17 @@ fit_and_predict <- function(features, model_name, tune) {
       verbose = 0
     )
 
-    return(list(
-      prob = as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test))),
-      model = list(booster = booster, recipe = prepped)
-    ))
+    prob <- as.numeric(predict(booster, xgboost::xgb.DMatrix(x_test)))
+
+    xgboost::xgb.save(booster, file.path(model_dir, paste0(model_key, ".json")))
+    saveRDS(
+      list(recipe = prepped, features = features, tune = tune,
+           x_test = x_test, test_ids = test_ef$primaryid,
+           positive_class = "Serious"),
+      file.path(model_dir, paste0(model_key, "_preprocessing.rds"))
+    )
+
+    return(prob)
   }
 
   no_resampling <- caret::trainControl(
@@ -425,37 +438,24 @@ fit_and_predict <- function(features, model_name, tune) {
     )
   }
 
-  list(
-    prob = as.numeric(predict(fit, newdata = test_data, type = "prob")[, "Serious"]),
-    model = fit
-  )
+  saveRDS(fit, file.path(model_dir, paste0(model_key, ".rds")))
+
+  as.numeric(predict(fit, newdata = test_data, type = "prob")[, "Serious"])
 }
-
-final_fits <- lapply(
-  setNames(names(feature_sets), names(feature_sets)),
-  function(scenario) {
-    lapply(
-      setNames(model_names, model_names),
-      function(model_name) {
-
-        cat("Fitting:", scenario, "-", model_name, "\n")
-
-        fit_and_predict(
-          feature_sets[[scenario]],
-          model_name,
-          best_tunes[[scenario]][[model_name]]
-        )
-      }
-    )
-  }
-)
 
 test_predictions <- rbindlist(
   lapply(names(feature_sets), function(scenario) {
     rbindlist(
       lapply(model_names, function(model_name) {
 
-        prob <- final_fits[[scenario]][[model_name]]$prob
+        cat("Fitting:", scenario, "-", model_name, "\n")
+
+        prob <- fit_and_predict(
+          feature_sets[[scenario]],
+          model_name,
+          best_tunes[[scenario]][[model_name]],
+          scenario = scenario
+        )
 
         stopifnot(length(prob) == nrow(test_ef), !anyNA(prob))
 
@@ -913,19 +913,8 @@ saveRDS(
   file.path(output_dir, "test_metadata.rds")
 )
 
-# Fitted models and the exact test data, used by
-# 08_model_interpretability.R.
-
-saveRDS(
-  list(
-    models = lapply(final_fits, function(fits) lapply(fits, `[[`, "model")),
-    feature_sets = feature_sets,
-    test_data = test_ef
-  ),
-  file.path(output_dir, "test_models.rds")
-)
-
 writeLines(
   capture.output(sessionInfo()),
   file.path(output_dir, "r_session_info.txt")
 )
+
